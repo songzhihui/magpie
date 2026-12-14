@@ -1485,6 +1485,11 @@ func download(ctx context.Context, a Asset, path string) error {
 		if viaAPI {
 			tctx = withAPIRoute(ctx)
 		}
+		// Probe only on the first automatic site attempt. Keep pinned
+		// sources, explicit mirrors and every subsequent retry as they are.
+		if try != 0 || !toGitHub || !toAPI {
+			on.GitHub = ""
+		}
 		if err = fetch(tctx, on, path); err == nil || ctx.Err() != nil || !Network(err) {
 			break
 		}
@@ -1495,7 +1500,7 @@ func download(ctx context.Context, a Asset, path string) error {
 		if toAPI {
 			left++
 		}
-		if left > 0 && (leaveRoute(err) || try >= len(retryWaits)-left) {
+		if left > 0 && (errors.Is(err, errFasterRoute) || leaveRoute(err) || try >= len(retryWaits)-left) {
 			if toGitHub {
 				toGitHub = false
 				before = append(before, fmt.Sprintf("%v (from %s)", err, hostOf(on.URL)))
@@ -1729,6 +1734,9 @@ func fetch(ctx context.Context, a Asset, path string) error {
 	// disk) is not, and isn't tried again
 	idle.Reset(stallAfter)
 	in := &readErr{r: res.Body, idle: idle}
+	if a.GitHub != "" && a.Size-have >= 4<<20 {
+		in.r = &slowBody{Reader: res.Body, ctx: tctx, url: a.GitHub, size: a.Size, done: have, start: time.Now()}
+	}
 	var body io.Reader = in
 	if report, ok := ctx.Value(progressKey{}).(func(done, total int64)); ok {
 		total := res.ContentLength
