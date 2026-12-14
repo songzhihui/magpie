@@ -44,6 +44,21 @@ function server(lang, ctl) {
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: settingsPayload(lang), fx: settingsPayload(lang).fx });
     if (url.pathname === "/api/settings") return json(settingsPayload(lang));
+    if (url.pathname === "/api/update/transfer") {
+      const { id, action } = route.request().postDataJSON();
+      const u = ctl.update;
+      if (id !== u.transfer.id) return json(u);
+      ctl.actions.push(action);
+      if (action === "pause") u.transfer = { id, paused: true };
+      if (action === "resume") u.transfer = { id: id + 1, alternate: true, canTest: true };
+      if (action === "test") u.transfer.kept = true;
+      if (action === "switch") {
+        u.downloadHost = "usemagpie.ai";
+        u.transfer = { id: id + 1, alternate: true };
+      }
+      if (action === "cancel") ctl.update = { state: "found", current: u.current, latest: u.latest };
+      return json(ctl.update);
+    }
     if (url.pathname === "/api/update/install" || url.pathname === "/api/update") return json({ ...ctl.update });
     if (url.pathname === "/api/plugins") return json({ plugins: [] });
     if (url.pathname === "/api/usage/quotas") return json([]);
@@ -75,6 +90,32 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
     t.after(() => browser.close());
     for (const lang of Object.keys(words)) {
+      await t.test(lang + ": About controls target the current transfer", async () => {
+        const ctl = { actions: [], update: at({ done: 15_000_000, step: "download", speed: 1_500_000, downloadHost: "github.com", transfer: { id: 3, alternate: true, canTest: true } }) };
+        const { page, errors } = await open(browser, lang, ctl, 420, "http://magpie.test/?view=settings&tab=about");
+        try {
+          const controls = page.locator("#about .transfer-actions button");
+          await controls.first().waitFor();
+          assert.equal(await controls.count(), 4);
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+          await controls.first().click();
+          await controls.nth(2).waitFor({ state: "detached" });
+          assert.equal(await controls.count(), 2);
+          assert.doesNotMatch(await page.locator("#about .sub:has(progress)").textContent(), /MB\/s/);
+          await controls.first().click();
+          await controls.nth(2).click();
+          await page.waitForFunction(() => document.querySelector("#about .sub:has(progress)")?.children.length === 3);
+          await controls.nth(1).click();
+          await page.locator("#about .sub:has(progress)").filter({ hasText: "usemagpie.ai" }).waitFor();
+          ctl.update = at({ step: "retry", transfer: { id: 12 } });
+          await controls.nth(1).waitFor({ state: "detached" });
+          assert.equal(await controls.count(), 1);
+          await controls.last().click();
+          await controls.first().waitFor({ state: "detached" });
+          assert.deepEqual(ctl.actions, ["pause", "resume", "test", "switch", "cancel"]);
+          assert.deepEqual(errors, []);
+        } finally { await page.context().close(); }
+      });
       const w = words[lang];
       for (const width of [900, 420]) {
         await t.test(`${lang} at ${width}px: the pill`, async () => {

@@ -5376,6 +5376,8 @@ input.words.remote-key { width: 160px; }
 .warm-at .warm-rm, .warm-at .warm-add { min-width: 24px; height: 26px; padding: 0 6px; font-size: 14px; line-height: 1; }
 .row.pref .sub .warn { color: var(--amber); }
 .row.pref .sub.wraps { white-space: normal; }
+.transfer-actions { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
+.transfer-actions button { white-space: normal; }
 .update-transfer { display: block; width: min(100%, 24em); height: 6px; margin-top: 6px; accent-color: var(--accent); }
 .row.pref code.sub.https-cmd { display: block; font-size: 11px; user-select: text; -webkit-user-select: text; overflow-wrap: anywhere; }
 .row.pref .login-allow-open { font: inherit; color: var(--accent); padding: 0; background: none; border: 0; cursor: pointer; }

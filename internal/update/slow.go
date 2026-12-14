@@ -18,6 +18,8 @@ var errFasterRoute = errors.New("the other download route was faster")
 // while sampling so even an unreachable alternative costs only 1.25s.
 type slowBody struct {
 	io.Reader
+	control    *Transfer
+	automatic  bool
 	ctx        context.Context
 	url        string
 	size, done int64
@@ -32,6 +34,18 @@ func (b *slowBody) Read(p []byte) (int, error) {
 	}
 	b.done += int64(n)
 	b.window += int64(n)
+	manual := b.control != nil && b.control.State().Testing
+	if manual {
+		defer b.control.tested()
+		elapsed := time.Since(b.start)
+		if elapsed > 0 && b.size-b.done >= 256<<10 && b.faster(float64(b.window)/elapsed.Seconds()) {
+			return n, errFasterRoute
+		}
+		return n, b.ctx.Err()
+	}
+	if !b.automatic {
+		return n, nil
+	}
 	elapsed := time.Since(b.start)
 	if elapsed < 15*time.Second || b.size-b.done < 4<<20 {
 		return n, nil
@@ -39,8 +53,8 @@ func (b *slowBody) Read(p []byte) (int, error) {
 	slow := float64(b.window)/elapsed.Seconds() < 100*1024
 	b.start, b.window = time.Now(), 0
 	if slow {
-		faster := b.faster()
-		b.url = ""
+		faster := b.faster(0)
+		b.automatic = false
 		if b.ctx.Err() != nil {
 			return n, b.ctx.Err()
 		}
@@ -54,7 +68,8 @@ func (b *slowBody) Read(p []byte) (int, error) {
 // A complete 256 KiB range in 1.25s (including redirects) beats twice
 // the threshold. Never append sample data. The ordinary resume request
 // and whole-file checksum remain the only path to installation.
-func (b *slowBody) faster() bool {
+func (b *slowBody) faster(current float64) bool {
+	start := time.Now()
 	const sample = 256 << 10
 	ctx, cancel := context.WithTimeout(b.ctx, 1250*time.Millisecond)
 	defer cancel()
@@ -73,5 +88,7 @@ func (b *slowBody) faster() bool {
 		return false
 	}
 	_, err = io.CopyN(io.Discard, res.Body, sample)
-	return err == nil && ctx.Err() == nil
+	// A user can also ask while a download is fast. Require a
+	// meaningful gain over the measured window, including setup time.
+	return err == nil && ctx.Err() == nil && sample > 1.25*current*time.Since(start).Seconds()
 }

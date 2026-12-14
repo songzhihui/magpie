@@ -36,6 +36,9 @@ func TestDownloadSlowSite(t *testing.T) {
 		{"ignores Range", time.Second, 200, 1, 0},
 		{"busy", time.Second, 503, 1, 0},
 		{"fast site", time.Millisecond, 206, 0, 0},
+		{"slow GitHub", time.Second, 206, 1, 1},
+		{"manual while fast", time.Millisecond, 206, 1, 0},
+		{"manual while slow", time.Second, 206, 1, 1},
 		{"timeout", time.Second, 0, 1, 0},
 		{"cancel", time.Second, 0, 1, 0},
 		{"mirror", time.Second, 206, 0, 0},
@@ -50,18 +53,39 @@ func TestDownloadSlowSite(t *testing.T) {
 			body := bytes.Repeat([]byte("release"), 1<<20)
 			size := len(body)
 			a := Asset{URL: "https://site.invalid/file", GitHub: "https://alternate.invalid/file", Size: int64(size), SHA256: fmt.Sprintf("%x", sha256.Sum256(body))}
+			t.Setenv("XDG_CACHE_HOME", t.TempDir())
 			synctest.Test(t, func(t *testing.T) {
+				primary := "site.invalid"
+				if tc.name == "slow GitHub" {
+					a.URL, a.GitHub = Site+"/files/package", "https://github.com/owner/repo/releases/download/v1/package"
+					recordRoute(historyPath(a), true, time.Now(), time.Second, 1<<20, false)
+					primary = "github.com"
+				}
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				if tc.name == "mirror" {
 					ctx = WithMirror(ctx, "https://mirror.invalid/")
+				}
+				if tc.name == "manual while fast" || tc.name == "manual while slow" {
+					var c *Transfer
+					ctx, c = WithTransfer(ctx)
+					defer c.Close()
+					tested := false
+					ctx = WithProgress(ctx, func(done, total int64) {
+						if done > 0 && !tested {
+							tested = true
+							if !c.Command(c.State().ID, "test") {
+								t.Fatal("speed test refused")
+							}
+						}
+					})
 				}
 				old := client
 				defer func() { client = old }()
 				probes, resumes := 0, 0
 				client = &http.Client{Transport: assetTransport(func(r *http.Request) (*http.Response, error) {
 					resp := &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: int64(size)}
-					if r.URL.Host == "site.invalid" {
+					if r.URL.Host == primary {
 						resp.Body = io.NopCloser(pacedBody{bytes.NewReader(body), tc.delay})
 						return resp, nil
 					}
@@ -74,6 +98,12 @@ func TestDownloadSlowSite(t *testing.T) {
 					resp.StatusCode = 206
 					if n == 2 {
 						probes++
+						if tc.name == "manual while fast" || tc.name == "manual while slow" {
+							time.Sleep(500 * time.Millisecond)
+						}
+						if tc.name == "slow GitHub" && r.URL.Host != "usemagpie.ai" {
+							t.Errorf("probed %s", r.URL.Host)
+						}
 						if tc.name == "cancel" {
 							cancel()
 						}

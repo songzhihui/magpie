@@ -1437,6 +1437,9 @@ var retryWaits = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Seco
 // asking with Range for what is still missing; the hash is checked over the whole file, the bytes kept
 // from the tries before included.
 func download(ctx context.Context, a Asset, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if a.SHA256 == "" {
 		return errors.New("the release lists no checksum for " + filepath.Base(path))
 	}
@@ -1466,26 +1469,48 @@ func download(ctx context.Context, a Asset, path string) error {
 	// through the user's mirror when one is set), then GitHub's API
 	// route (apiroute.go), never through a mirror.
 	on, viaAPI := a, false
-	toGitHub := a.GitHub != "" && a.GitHub != a.URL
+	hasAlternate := a.GitHub != "" && a.GitHub != a.URL
 	toAPI := mirrorOf(ctx) == ""
 	// Settings' update source (source.go): GitHub only starts at github.com
 	// and goes on to its API route; the site only goes to no other
 	switch Source() {
 	case settings.UpdateSourceGitHub:
-		if toGitHub {
-			on.URL, toGitHub = a.GitHub, false
+		if hasAlternate {
+			on.URL, hasAlternate = a.GitHub, false
 		}
 	case settings.UpdateSourceSite:
-		toGitHub, toAPI = false, false
+		hasAlternate, toAPI = false, false
 	}
+	// Keep the original asset for API discovery, even when the two
+	// direct routes start in reverse order.
+	auto := hasAlternate && toAPI
+	other := a.GitHub
+	history := ""
+	if auto {
+		history = historyPath(a)
+		if readHistory(history).githubFirst(time.Now()) {
+			on.URL, other = other, a.URL
+		}
+	}
+	control, _ := ctx.Value(transferKey{}).(*Transfer)
+	switches := 0
+	immediate := false
 	var before []string // each route left, and how it failed
 	for try := 0; try <= len(retryWaits); try++ {
-		if try > 0 {
+		if err = control.wait(ctx); err != nil {
+			break
+		}
+		if try > 0 && !immediate {
+			control.open(nil) // cancellation remains available during backoff
 			step(ctx, StepRetry)
 			select {
 			case <-ctx.Done():
-				return err
+				err = ctx.Err()
 			case <-time.After(retryWaits[try-1]):
+			}
+			control.end()
+			if ctx.Err() != nil {
+				break
 			}
 		}
 		step(ctx, StepDownload)
@@ -1493,29 +1518,61 @@ func download(ctx context.Context, a Asset, path string) error {
 		if viaAPI {
 			tctx = withAPIRoute(ctx)
 		}
-		// Probe only on the first automatic site attempt. Keep pinned
-		// sources, explicit mirrors and every subsequent retry as they are.
-		if try != 0 || !toGitHub || !toAPI {
-			on.GitHub = ""
+		// A manual pause or switch spends no network retry.
+		fresh := try == 0 && !immediate
+		immediate = false
+		on.GitHub = ""
+		if auto && !viaAPI {
+			on.GitHub = other
 		}
-		if err = fetchFrom(tctx, &on, path); err == nil || ctx.Err() != nil || !Network(err) {
+		attempt := attemptStats{race: fresh, probe: switches < 1}
+		err = fetchFrom(tctx, &on, path, &attempt)
+		if auto && !viaAPI {
+			if on.URL == a.URL {
+				other = a.GitHub
+			} else {
+				other = a.URL
+			}
+			if attempt.wonRace {
+				// The losing host has already had a chance on this request.
+				hasAlternate = false
+			}
+			if ctx.Err() == nil && (err == nil || Network(err)) {
+				recordRoute(history, on.URL == a.GitHub, time.Now(), attempt.elapsed, attempt.bytes, err != nil)
+			}
+		}
+		if ctx.Err() != nil {
+			err = ctx.Err()
 			break
 		}
-		if on.URL == a.GitHub {
-			toGitHub = false
+		if err == nil {
+			break
+		}
+		if errors.Is(err, errPause) || errors.Is(err, errSwitch) || errors.Is(err, errFasterRoute) {
+			if !errors.Is(err, errPause) {
+				on.URL, other = other, on.URL
+				switches++
+				hasAlternate = false
+			}
+			try--
+			immediate = true
+			continue
+		}
+		if !Network(err) {
+			break
 		}
 		left := 0
-		if toGitHub {
+		if hasAlternate {
 			left++
 		}
 		if toAPI {
 			left++
 		}
-		if left > 0 && (errors.Is(err, errFasterRoute) || leaveRoute(err) || try >= len(retryWaits)-left) {
-			if toGitHub {
-				toGitHub = false
+		if left > 0 && (leaveRoute(err) || try >= len(retryWaits)-left) {
+			if hasAlternate {
+				hasAlternate = false
 				before = append(before, fmt.Sprintf("%v (from %s)", err, hostOf(on.URL)))
-				on.URL = a.GitHub
+				on.URL, other = other, on.URL
 			} else {
 				toAPI = false
 				if api, aerr := apiRoute(ctx, a); api != "" {
@@ -1634,11 +1691,17 @@ func Network(err error) bool { return errors.As(err, new(*NetError)) }
 // the beginning. A try the network breaks off keeps what came, for the next
 // one; any other failure removes it.
 func fetch(ctx context.Context, a Asset, path string) error {
-	return fetchFrom(ctx, &a, path)
+	return fetchFrom(ctx, &a, path, &attemptStats{})
+}
+
+type attemptStats struct {
+	race, probe, wonRace bool
+	bytes                int64
+	elapsed              time.Duration
 }
 
 // fetchFrom keeps the winning route for retries if a transfer breaks.
-func fetchFrom(ctx context.Context, a *Asset, path string) error {
+func fetchFrom(ctx context.Context, a *Asset, path string, attempt *attemptStats) error {
 	// through a mirror when one is given (mirror.go): the hash checked
 	// below is still the feed's
 	u := a.URL
@@ -1651,7 +1714,15 @@ func fetchFrom(ctx context.Context, a *Asset, path string) error {
 	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
 		have = fi.Size()
 	}
+	control, _ := ctx.Value(transferKey{}).(*Transfer)
+	tctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer control.end()
 	fail := func(err error) error {
+		control.end()
+		if cause := context.Cause(tctx); cause == errPause || cause == errSwitch {
+			return cause
+		}
 		if !Network(err) {
 			os.Remove(path) // what stays, download clears or says it can't
 		}
@@ -1675,8 +1746,7 @@ func fetchFrom(ctx context.Context, a *Asset, path string) error {
 	}
 	// a try that hears nothing for stallAfter, from the ask to the last
 	// byte, is broken off as the network's (errStalled)
-	tctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
+	control.open(cancel)
 	idle := time.AfterFunc(stallAfter, func() { cancel(errStalled) })
 	defer idle.Stop()
 	netErr := func(err error) error {
@@ -1700,11 +1770,12 @@ func fetchFrom(ctx context.Context, a *Asset, path string) error {
 			// carries Accept and Range to where it is
 			req.Header.Set("Accept", "application/octet-stream")
 		}
-		if have == 0 && !restarted && a.GitHub != "" && u == a.URL && !onAPIRoute(ctx) {
+		if attempt.race && have == 0 && !restarted && a.GitHub != "" && u == a.URL && !onAPIRoute(ctx) {
 			var backup bool
 			res, backup, err = firstByte(req, a.GitHub)
 			if backup {
-				u, a.URL, a.GitHub = a.GitHub, a.GitHub, ""
+				attempt.wonRace = true
+				u, a.URL, a.GitHub = a.GitHub, a.GitHub, a.URL
 			}
 		} else {
 			res, err = source.Do(fileClient(), req)
@@ -1761,8 +1832,9 @@ func fetchFrom(ctx context.Context, a *Asset, path string) error {
 	// disk) is not, and isn't tried again
 	idle.Reset(stallAfter)
 	in := &readErr{r: res.Body, idle: idle}
-	if a.GitHub != "" && a.Size-have >= 4<<20 {
-		in.r = &slowBody{Reader: res.Body, ctx: tctx, url: a.GitHub, size: a.Size, done: have, start: time.Now()}
+	if a.GitHub != "" {
+		control.routes(a.Size-have >= 256<<10)
+		in.r = &slowBody{control: control, automatic: attempt.probe, Reader: res.Body, ctx: tctx, url: a.GitHub, size: a.Size, done: have, start: time.Now()}
 	}
 	var body io.Reader = in
 	if report, ok := ctx.Value(progressKey{}).(func(done, total int64)); ok {
@@ -1775,7 +1847,13 @@ func fetchFrom(ctx context.Context, a *Asset, path string) error {
 		body = &counter{r: in, done: have, total: max(total, 0), report: report}
 		report(have, max(total, 0))
 	}
-	_, err = io.Copy(f, body)
+	start := time.Now()
+	attempt.bytes, err = io.Copy(f, body)
+	attempt.elapsed = time.Since(start)
+	control.end()
+	if cause := context.Cause(tctx); cause == errPause || cause == errSwitch || ctx.Err() != nil {
+		err = cause
+	}
 	if err == nil {
 		// on disk before it is checked and put in: a power cut just after
 		// the swap would otherwise find the name of a program whose bytes

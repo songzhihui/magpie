@@ -97,6 +97,7 @@ type updater struct {
 	total        int64
 	step         string // downloading: the step under way (update.StepDownload, …)
 	downloadHost string
+	transfer     *update.Transfer
 	rate         []progMark // downloading: the last few seconds' progress, for its speed
 	onReady      func(version string)
 	// the waiting update's notes follow the pages' language (freecss on
@@ -186,9 +187,10 @@ type updateJSON struct {
 	// (update.StepDownload, StepRetry, StepVerify, StepUnpack,
 	// StepSignature), and how fast the bytes came over the last seconds,
 	// per second, left out while too little is known
-	Step         string `json:"step,omitempty"`
-	Speed        int64  `json:"speed,omitempty"`
-	DownloadHost string `json:"downloadHost,omitempty"`
+	Step         string                `json:"step,omitempty"`
+	Speed        int64                 `json:"speed,omitempty"`
+	DownloadHost string                `json:"downloadHost,omitempty"`
+	Transfer     *update.TransferState `json:"transfer,omitempty"`
 	// blocked: the version this computer wouldn't start, and why (#894)
 	Blocked *update.Blocked `json:"blocked,omitempty"`
 
@@ -810,6 +812,9 @@ func (u *updater) run() {
 	// nothing to install
 	u.state, u.done, u.total, u.staged, u.step, u.rate = "downloading", 0, 0, "", "", nil
 	u.downloadHost = ""
+	ctx, transfer := update.WithTransfer(ctx)
+	defer transfer.Close()
+	u.transfer = transfer
 	found := updateNow()
 	u.mu.Unlock()
 	ctx = update.WithDownloadHost(ctx, func(host string) {
@@ -845,6 +850,14 @@ func (u *updater) run() {
 	u.mu.Lock()
 	again := u.again
 	u.again = false
+	u.transfer = nil
+	if transfer.Canceled() {
+		u.state, u.fetch, u.restarting = "found", false, false
+		u.waiting, u.whenIdle = false, nil
+		u.waitGen++
+		u.autoSkip = rel.Version
+		return
+	}
 	if err != nil {
 		log.Println("update:", err)
 		u.state, u.err, u.retry, u.mirror, u.network = "error", err.Error(), true, update.MirrorOf(err), update.Network(err)
@@ -999,6 +1012,17 @@ func (u *updater) jsonIn(lang string) updateJSON {
 		if u.step == update.StepDownload {
 			j.Speed = speedOf(u.rate, u.done, time.Now())
 			j.DownloadHost = u.downloadHost
+		}
+		if u.step == update.StepDownload || u.step == update.StepRetry {
+			if u.transfer != nil {
+				s := u.transfer.State()
+				if s.ID != 0 {
+					j.Transfer = &s
+				}
+				if s.Paused {
+					j.Speed = 0
+				}
+			}
 		}
 	}
 	if u.state == "blocked" {
@@ -1184,6 +1208,24 @@ func updateRoutes(mux *http.ServeMux, w Windows) {
 		updates.inLang(lang) // the check's notes are in the page's language
 		updates.check()
 		writeJSON(rw, updates.jsonIn(lang))
+	})
+	mux.HandleFunc("POST /api/update/transfer", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ID     uint64
+			Action string
+		}
+		if json.NewDecoder(r.Body).Decode(&in) != nil {
+			http.Error(rw, "invalid command", http.StatusBadRequest)
+			return
+		}
+		updates.mu.Lock()
+		c := updates.transfer
+		updates.mu.Unlock()
+		if c != nil {
+			c.Command(in.ID, in.Action)
+		}
+		// A stale click simply refreshes the row with the current request.
+		writeJSON(rw, updates.json())
 	})
 	// install restarts into the staged version; after a failed download it
 	// downloads it again, and the page restarts once it's in. Only an app

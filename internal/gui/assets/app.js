@@ -4740,6 +4740,7 @@ async function renderUpdateBadge() {
 const UPDATE_STEPS = { retry: "Reconnecting…", verify: "Verifying…", unpack: "Unpacking…", signature: "Checking signature…" };
 function downloadingText(u) {
   const p = u?.total > 0 ? Math.floor(((u.done || 0) / u.total) * 100) : NaN, s = UPDATE_STEPS[u?.step];
+  if (u?.transfer?.paused) return t("Paused");
   if (s && u.step !== "retry") return t(s);
   return (s ? t(s) : Number.isFinite(p) ? t("Downloading… {p}%", { p: Math.min(100, Math.max(0, p)) }) : t("Downloading…")) + (u?.speed ? " · " + speedText(u.speed) : "");
 }
@@ -21688,6 +21689,40 @@ async function renderUpdate(r, u) {
   sub.classList.add("say");
   sub.title = "";
   sub.classList.remove("wraps");
+  // Keep the controls mounted across progress polls so a redraw between
+  // pointer down and up can't swallow a click or steal keyboard focus.
+  const transfer = u.state === "downloading" && (u.step === "download" || u.step === "retry") && !web && u.transfer;
+  let controls = who.querySelector(".transfer-actions");
+  const key = JSON.stringify(transfer);
+  if (controls && controls.dataset.key !== key) { controls.remove(); controls = null; }
+  if (transfer && !controls) {
+    controls = el("div", "transfer-actions");
+    controls.dataset.key = key;
+    const action = (label, command, disabled = false) => {
+      const b = el("button", "text", label);
+      b.type = "button";
+      b.disabled = disabled;
+      b.onclick = async () => {
+        const mine = seqOf(r) + 1;
+        updateSeq.set(r, mine);
+        for (const button of controls.children) button.disabled = true;
+        let next;
+        try { next = await api("update/transfer", { id: transfer.id, action: command }); }
+        catch (err) { statusErr(err); }
+        if (r.isConnected && seqOf(r) === mine) {
+          controls.remove();
+          renderUpdate(r, next);
+        }
+      };
+      controls.append(b);
+    };
+    if (transfer.paused) action(t("Resume"), "resume");
+    else if (u.step === "download") action(t("Pause download"), "pause");
+    if (transfer.alternate) action(t("Switch download source"), "switch");
+    if (transfer.canTest) action(transfer.testing ? t("Testing…") : t("Test alternate source"), "test", transfer.testing);
+    action(t("Cancel download"), "cancel");
+    who.append(controls);
+  }
   // the release page's button outlives a redraw (every 700ms downloading)
   const kept = val.querySelector("button.update-page");
   for (const b of val.querySelectorAll("button")) if (b !== kept) b.remove();
@@ -21804,12 +21839,12 @@ async function renderUpdate(r, u) {
         again(700);
         break;
       }
-      sub.textContent = t("Downloading {v}…", { v: u.latest });
+      sub.textContent = transfer?.paused ? t("Paused") : t("Downloading {v}…", { v: u.latest });
       if (u.total) sub.textContent += " " + Math.floor(((u.done || 0) / u.total) * 100) + "% · " + t("{done} of {total} MB", { done: ((u.done || 0) / 1e6).toFixed(1), total: (u.total / 1e6).toFixed(1) });
       else if (u.done) sub.textContent += " " + t("{done} MB", { done: (u.done / 1e6).toFixed(1) });
       if (u.step === "retry") sub.textContent += " · " + t("Reconnecting…");
       else {
-        if (u.speed > 0) {
+        if (u.speed > 0 && !transfer?.paused) {
           sub.textContent += " · " + speedText(u.speed);
           if (u.done > 0 && u.total > u.done) {
             const sec = Math.ceil((u.total - u.done) / u.speed);
@@ -21817,6 +21852,7 @@ async function renderUpdate(r, u) {
           }
         }
         if (u.downloadHost) sub.append(el("div", "", t("Download source") + " · " + u.downloadHost));
+        if (transfer?.kept) sub.append(el("div", "", t("No faster source found")));
         if (u.total > 0) {
           const bar = el("progress", "update-transfer");
           bar.setAttribute("aria-label", t("Downloading {v}…", { v: u.latest }));
