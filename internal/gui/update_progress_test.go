@@ -92,6 +92,9 @@ func TestUpdateDownloadSaysStepAndSpeed(t *testing.T) {
 		t.Fatal("the download never said how fast it went")
 	}
 	for _, j := range moving {
+		if j.DownloadHost != "127.0.0.1" {
+			t.Fatalf("download host = %q, want the host alone", j.DownloadHost)
+		}
 		// at most every byte in the shortest span speedOf takes, a second
 		if j.Done <= 0 || j.Total != int64(len(body)) || j.Speed > j.Total {
 			t.Fatalf("while downloading: %+v", j)

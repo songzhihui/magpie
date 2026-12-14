@@ -21808,7 +21808,24 @@ async function renderUpdate(r, u) {
       if (u.total) sub.textContent += " " + Math.floor(((u.done || 0) / u.total) * 100) + "% · " + t("{done} of {total} MB", { done: ((u.done || 0) / 1e6).toFixed(1), total: (u.total / 1e6).toFixed(1) });
       else if (u.done) sub.textContent += " " + t("{done} MB", { done: (u.done / 1e6).toFixed(1) });
       if (u.step === "retry") sub.textContent += " · " + t("Reconnecting…");
-      else if (u.speed) sub.textContent += " · " + speedText(u.speed);
+      else {
+        if (u.speed > 0) {
+          sub.textContent += " · " + speedText(u.speed);
+          if (u.done > 0 && u.total > u.done) {
+            const sec = Math.ceil((u.total - u.done) / u.speed);
+            sub.textContent += " · " + (sec < 60 ? t("About {n}s left", { n: sec }) : t("About {n} min left", { n: Math.ceil(sec / 60) }));
+          }
+        }
+        if (u.downloadHost) sub.append(el("div", "", t("Download source") + " · " + u.downloadHost));
+        if (u.total > 0) {
+          const bar = el("progress", "update-transfer");
+          bar.setAttribute("aria-label", t("Downloading {v}…", { v: u.latest }));
+          bar.max = u.total;
+          bar.value = u.done || 0;
+          sub.append(bar);
+        }
+        sub.classList.add("wraps");
+      }
       page();
       again(700);
       break;

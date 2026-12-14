@@ -115,15 +115,19 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         });
 
         await t.test(`${lang} at ${width}px: Settings' Version row`, async () => {
-          const ctl = { update: at({ done: 15_000_000, step: "download", speed: 1_500_000 }) };
+          const ctl = { update: at({ done: 15_000_000, step: "download", speed: 1_500_000, downloadHost: "release-assets.githubusercontent.com" }) };
           const { page, errors } = await open(browser, lang, ctl, width, "http://magpie.test/?view=settings&tab=about");
           const sub = page.locator("#about .row.pref .sub", { hasText: "0.1.401" }).first();
           await sub.waitFor();
           await page.waitForFunction(() => /50%|50 %/.test([...document.querySelectorAll("#about .row.pref .sub")].map((s) => s.textContent).join("|")));
-          assert.match(await sub.textContent(), /15\.0.*30\.0.* · 1\.5 MB\/s$/);
+          assert.match(await sub.textContent(), /15\.0.*30\.0.* · 1\.5 MB\/s.*10.*release-assets\.githubusercontent\.com$/);
+          assert.ok(await sub.evaluate((s) => s.scrollWidth <= s.clientWidth + 1));
+          assert.equal(await sub.locator("progress").evaluate((bar) => bar.position), 0.5);
           ctl.update = at({ done: 15_000_000, step: "retry" });
           await sub.filter({ hasText: w.retry }).waitFor();
           assert.ok((await sub.textContent()).endsWith(" · " + w.retry));
+          assert.doesNotMatch(await sub.textContent(), /githubusercontent|MB\/s/);
+          assert.equal(await sub.locator("progress").count(), 0);
           for (const step of ["verify", "unpack", "signature"]) {
             ctl.update = at({ done: 30_000_000, step });
             await sub.filter({ hasText: w[step] }).waitFor();

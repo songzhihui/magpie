@@ -1396,6 +1396,14 @@ const (
 	StepSignature = "signature" // the Mac app's signature checked
 )
 
+type downloadHostKey struct{}
+
+// WithDownloadHost reports the host serving the file after redirects.
+// Never pass credentials, paths or signed query strings to the window.
+func WithDownloadHost(ctx context.Context, f func(string)) context.Context {
+	return context.WithValue(ctx, downloadHostKey{}, f)
+}
+
 // WithStep has an update made under ctx say each step it starts.
 func WithStep(ctx context.Context, f func(step string)) context.Context {
 	return context.WithValue(ctx, stepKey{}, f)
@@ -1490,8 +1498,11 @@ func download(ctx context.Context, a Asset, path string) error {
 		if try != 0 || !toGitHub || !toAPI {
 			on.GitHub = ""
 		}
-		if err = fetch(tctx, on, path); err == nil || ctx.Err() != nil || !Network(err) {
+		if err = fetchFrom(tctx, &on, path); err == nil || ctx.Err() != nil || !Network(err) {
 			break
+		}
+		if on.URL == a.GitHub {
+			toGitHub = false
 		}
 		left := 0
 		if toGitHub {
@@ -1623,6 +1634,11 @@ func Network(err error) bool { return errors.As(err, new(*NetError)) }
 // the beginning. A try the network breaks off keeps what came, for the next
 // one; any other failure removes it.
 func fetch(ctx context.Context, a Asset, path string) error {
+	return fetchFrom(ctx, &a, path)
+}
+
+// fetchFrom keeps the winning route for retries if a transfer breaks.
+func fetchFrom(ctx context.Context, a *Asset, path string) error {
 	// through a mirror when one is given (mirror.go): the hash checked
 	// below is still the feed's
 	u := a.URL
@@ -1684,7 +1700,15 @@ func fetch(ctx context.Context, a Asset, path string) error {
 			// carries Accept and Range to where it is
 			req.Header.Set("Accept", "application/octet-stream")
 		}
-		res, err = source.Do(fileClient(), req)
+		if have == 0 && !restarted && a.GitHub != "" && u == a.URL && !onAPIRoute(ctx) {
+			var backup bool
+			res, backup, err = firstByte(req, a.GitHub)
+			if backup {
+				u, a.URL, a.GitHub = a.GitHub, a.GitHub, ""
+			}
+		} else {
+			res, err = source.Do(fileClient(), req)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return fail(err)
@@ -1725,6 +1749,9 @@ func fetch(ctx context.Context, a Asset, path string) error {
 			return fail(&MirrorError{Mirror: mirror, Err: fmt.Errorf("download %s through the mirror %s: %s", name, mirror, res.Status)})
 		}
 		return fail(fmt.Errorf("download %s: %s", name, res.Status))
+	}
+	if report, ok := ctx.Value(downloadHostKey{}).(func(string)); ok && res.Request != nil && res.Request.URL != nil {
+		report(res.Request.URL.Hostname())
 	}
 	f, err := os.OpenFile(path, flag, 0o644)
 	if err != nil {

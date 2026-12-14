@@ -91,13 +91,14 @@ type updater struct {
 	// clock asks it: a click on Check among them is answered by the
 	// download just in, which a newer version takes the place of only
 	// when it gives way (givesWay)
-	again   bool
-	asked   time.Time // when the feed was last asked, by the clock or a click
-	done    int64     // downloading: bytes so far, of total (0 when unknown)
-	total   int64
-	step    string     // downloading: the step under way (update.StepDownload, …)
-	rate    []progMark // downloading: the last few seconds' progress, for its speed
-	onReady func(version string)
+	again        bool
+	asked        time.Time // when the feed was last asked, by the clock or a click
+	done         int64     // downloading: bytes so far, of total (0 when unknown)
+	total        int64
+	step         string // downloading: the step under way (update.StepDownload, …)
+	downloadHost string
+	rate         []progMark // downloading: the last few seconds' progress, for its speed
+	onReady      func(version string)
 	// the waiting update's notes follow the pages' language (freecss on
 	// Discord): the one they last asked in, else the app's
 	lang     string    // the pages' language, "" before one asked
@@ -185,8 +186,9 @@ type updateJSON struct {
 	// (update.StepDownload, StepRetry, StepVerify, StepUnpack,
 	// StepSignature), and how fast the bytes came over the last seconds,
 	// per second, left out while too little is known
-	Step  string `json:"step,omitempty"`
-	Speed int64  `json:"speed,omitempty"`
+	Step         string `json:"step,omitempty"`
+	Speed        int64  `json:"speed,omitempty"`
+	DownloadHost string `json:"downloadHost,omitempty"`
 	// blocked: the version this computer wouldn't start, and why (#894)
 	Blocked *update.Blocked `json:"blocked,omitempty"`
 
@@ -807,8 +809,14 @@ func (u *updater) run() {
 	// an older download is replaced by this one: until it is in, there is
 	// nothing to install
 	u.state, u.done, u.total, u.staged, u.step, u.rate = "downloading", 0, 0, "", "", nil
+	u.downloadHost = ""
 	found := updateNow()
 	u.mu.Unlock()
+	ctx = update.WithDownloadHost(ctx, func(host string) {
+		u.mu.Lock()
+		u.downloadHost = host
+		u.mu.Unlock()
+	})
 	ctx = update.WithProgress(ctx, func(done, total int64) {
 		u.mu.Lock()
 		u.done, u.total = done, total
@@ -818,6 +826,9 @@ func (u *updater) run() {
 	ctx = update.WithStep(ctx, func(step string) {
 		u.mu.Lock()
 		u.step = step
+		if step == update.StepDownload {
+			u.downloadHost, u.rate = "", nil
+		}
 		u.mu.Unlock()
 	})
 	var staged string
@@ -987,6 +998,7 @@ func (u *updater) jsonIn(lang string) updateJSON {
 		j.Done, j.Total, j.Step = u.done, u.total, u.step
 		if u.step == update.StepDownload {
 			j.Speed = speedOf(u.rate, u.done, time.Now())
+			j.DownloadHost = u.downloadHost
 		}
 	}
 	if u.state == "blocked" {
