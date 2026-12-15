@@ -82,3 +82,55 @@ window.hookFold = function (about, s) {
   if (!s.updateHookShow) return about.parentNode.querySelector(":scope > .update-hook-fold")?.remove();
   import("./updatehook.js").then(() => about.isConnected && drawHookFold(about, s), statusErr);
 };
+
+// Explicit desktop check. Only the update proxy can be changed here.
+window.updateDiagnostics = function (s, row) {
+  const run = el("button", "text", t("Test"));
+  const r = row(t("Update diagnostics"), t("Test the current connection, direct access and local proxies. Direct tests bypass your proxy."), "", run);
+  r.classList.add("update-diagnostics");
+  $("#updateSourceRow").after(r);
+  r.querySelector(".sub").classList.add("wraps", "say");
+  const output = el("div", "diagnostic-results");
+  output.setAttribute("aria-live", "polite");
+  r.querySelector(".who").append(output);
+  const names = { dns: t("DNS lookup failed"), tls: t("TLS check failed"), timeout: t("Request timed out"), proxy: t("Proxy unavailable"), short: t("Incomplete response"), connection: t("Cannot connect") };
+  run.onclick = async () => {
+    run.disabled = true;
+    run.textContent = t("Testing…");
+    output.replaceChildren();
+    try {
+      const rows = await api("update/diagnose", {});
+      if (!r.isConnected) return;
+      const lines = [];
+      for (const { route, results } of rows) {
+        const local = route !== "current" && route !== "direct";
+        const label = local ? route : route === "current" ? t("Current") : t("Direct");
+        const item = el("div", "diagnostic-route");
+        const head = el("div", "diagnostic-name", label);
+        item.append(head);
+        lines.push(local ? new URL(route).protocol + " " + t("Local proxy") : label);
+        for (const { host, ms, failure } of results) {
+          const text = host + " · " + (failure ? names[failure] || failure : ms + " ms");
+          lines.push(text);
+          item.append(el("div", failure ? "err" : "", text));
+        }
+        if (route !== "current" && results.some((x) => !x.failure)) {
+          if (route === s.updateProxy) head.append(el("span", "", t("Current")));
+          else {
+            const apply = el("button", "text", t("Use for updates only"));
+            apply.onclick = () => savePrefs({ updateProxy: route });
+            head.append(apply);
+          }
+        }
+        output.append(item);
+      }
+      if (!rows.some((x) => x.route.includes("://"))) output.append(el("div", "", t("No local proxy detected")));
+      const note = t("Sorted by availability and response time. Download speed may differ.");
+      output.append(el("div", "", note));
+      const report = el("button", "text", t("Copy Report"));
+      report.onclick = () => copy(lines.join("\n"), t("Update diagnostics"), report);
+      output.append(report);
+    } catch (err) { statusErr(err); }
+    finally { run.disabled = false; run.textContent = t("Test"); }
+  };
+};

@@ -1209,6 +1209,19 @@ func updateRoutes(mux *http.ServeMux, w Windows) {
 		updates.check()
 		writeJSON(rw, updates.jsonIn(lang))
 	})
+	if !isWeb(w) {
+		var running = make(chan struct{}, 1)
+		mux.HandleFunc("POST /api/update/diagnose", func(rw http.ResponseWriter, r *http.Request) {
+			select {
+			case running <- struct{}{}:
+				defer func() { <-running }()
+			default:
+				http.Error(rw, "already testing", http.StatusTooManyRequests)
+				return
+			}
+			writeJSON(rw, update.Diagnose(r.Context()))
+		})
+	}
 	mux.HandleFunc("POST /api/update/transfer", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			ID     uint64

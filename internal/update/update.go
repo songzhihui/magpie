@@ -1451,8 +1451,8 @@ func download(ctx context.Context, a Asset, path string) error {
 	if err := attestedFile(ctx, a, filepath.Base(path)); err != nil {
 		return err
 	}
-	// a file left by an earlier run is no part of this one; one that can't
-	// go is said so here, not asked to go on from its end (416)
+	// Staging files never serve as prefixes. Only the cache entry
+	// matched by resumable can survive a restart.
 	if err := clearFile(path); err != nil {
 		return err
 	}
@@ -1461,6 +1461,10 @@ func download(ctx context.Context, a Asset, path string) error {
 	if fromUpstream(ctx, a, path) {
 		return nil
 	}
+	return resumable(ctx, a, path)
+}
+
+func downloadFile(ctx context.Context, a Asset, path string, keep bool) error {
 	var err error
 	// the tries go to a's own address, then, once it answered busy,
 	// timed out, stalled or couldn't be resolved, or for the
@@ -1597,8 +1601,10 @@ func download(ctx context.Context, a Asset, path string) error {
 			}
 			err = fmt.Errorf("%s, and %s: %w", strings.Join(before, ", "), last, err)
 		}
-		if cerr := clearFile(path); cerr != nil {
-			err = errors.Join(err, cerr)
+		if !keep {
+			if cerr := clearFile(path); cerr != nil {
+				err = errors.Join(err, cerr)
+			}
 		}
 	}
 	return err
@@ -1723,7 +1729,7 @@ func fetchFrom(ctx context.Context, a *Asset, path string, attempt *attemptStats
 		if cause := context.Cause(tctx); cause == errPause || cause == errSwitch {
 			return cause
 		}
-		if !Network(err) {
+		if !Network(err) && ctx.Err() == nil {
 			os.Remove(path) // what stays, download clears or says it can't
 		}
 		if u != a.URL && !errors.As(err, new(*MirrorError)) {
@@ -1873,9 +1879,9 @@ func fetchFrom(ctx context.Context, a *Asset, path string, attempt *attemptStats
 	// the whole file, what earlier tries kept included, against the feed's
 	step(ctx, StepVerify)
 	if !strings.EqualFold(fileHash(path), a.SHA256) {
-		err = fmt.Errorf("%s does not match its checksum", name)
+		err = fmt.Errorf("%s %w", name, errWrongFile)
 		if u != a.URL {
-			err = fmt.Errorf("%s from the mirror %s does not match its checksum from %s; not installed", name, mirror, Site)
+			err = fmt.Errorf("%s from the mirror %s %w from %s; not installed", name, mirror, errWrongFile, Site)
 		}
 		return fail(err)
 	}

@@ -6643,3 +6643,8 @@ body.linux .action-confirm::backdrop { -webkit-backdrop-filter: none; backdrop-f
 .tr-ask[hidden] { display: none; }
 .tr-ask-q { margin-right: 2px; }
 .tr-ask .link { padding: 3px 2px; }
+
+.update-diagnostics:has(.diagnostic-route) { align-items: flex-start; }
+.diagnostic-results { font-size: .9em; line-height: 1.55; overflow-wrap: anywhere; }
+.diagnostic-route { padding-block: 8px; font-variant-numeric: tabular-nums; }
+.diagnostic-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; font-weight: 600; }

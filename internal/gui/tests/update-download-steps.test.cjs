@@ -43,7 +43,18 @@ function server(lang, ctl) {
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:false};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: settingsPayload(lang), fx: settingsPayload(lang).fx });
-    if (url.pathname === "/api/settings") return json(settingsPayload(lang));
+    if (url.pathname === "/api/settings") {
+      if (route.request().method() === "POST") ctl.saved = route.request().postDataJSON();
+      return json({ ...settingsPayload(lang), ...ctl.saved });
+    }
+    if (url.pathname === "/api/update/diagnose") {
+      ctl.checked++;
+      return json([
+        { route: "http://127.0.0.1:7890", results: [{ host: "usemagpie.ai", ms: 280 }] },
+        { route: "direct", results: [{ host: "usemagpie.ai", failure: "timeout" }] },
+        { route: "current", results: [{ host: "api.github.com", failure: "HTTP 429" }] },
+      ]);
+    }
     if (url.pathname === "/api/update/transfer") {
       const { id, action } = route.request().postDataJSON();
       const u = ctl.update;
@@ -90,6 +101,33 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
     t.after(() => browser.close());
     for (const lang of Object.keys(words)) {
+      await t.test(lang + ": diagnostics only run on request and only set the update proxy", async () => {
+        const ctl = { checked: 0, update: { state: "latest", current: "0.1.400" } };
+        const { page, errors } = await open(browser, lang, ctl, 420, "http://magpie.test/?view=settings&tab=about");
+        try {
+          const row = page.locator("#about .update-diagnostics");
+          await row.waitFor();
+          assert.ok(await row.locator(".sub").isVisible(), "direct access notice");
+          assert.equal(ctl.checked, 0);
+          await row.locator(".val button").click();
+          await row.getByText("usemagpie.ai · 280 ms").waitFor();
+          assert.equal(ctl.checked, 1);
+          assert.equal(ctl.saved, undefined);
+          assert.equal(await row.locator(".diagnostic-route button").count(), 1);
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+          await page.evaluate(() => { window.copy = (s) => { window.reportText = s; }; });
+          await row.locator(".diagnostic-results > button").click();
+          const report = await page.evaluate(() => window.reportText);
+          assert.match(report, /HTTP 429/);
+          assert.doesNotMatch(report, /127\.0\.0\.1|7890/);
+          const saved = page.waitForResponse((r) => r.url().endsWith("/api/settings") && r.request().method() === "POST");
+          await row.locator(".diagnostic-route button").click();
+          await saved;
+          assert.equal(ctl.saved.updateProxy, "http://127.0.0.1:7890");
+          assert.equal(ctl.saved.proxy, "");
+          assert.deepEqual(errors, []);
+        } finally { await page.context().close(); }
+      });
       await t.test(lang + ": About controls target the current transfer", async () => {
         const ctl = { actions: [], update: at({ done: 15_000_000, step: "download", speed: 1_500_000, downloadHost: "github.com", transfer: { id: 3, alternate: true, canTest: true } }) };
         const { page, errors } = await open(browser, lang, ctl, 420, "http://magpie.test/?view=settings&tab=about");
